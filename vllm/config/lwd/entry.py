@@ -28,6 +28,13 @@ class LwdConfig:
     topology: LwdTopology
     coordination: LwdCoordinationConfig | None = None
     api: LwdAPIConfig = field(default_factory=LwdAPIConfig)
+    # Runtime-only generation identifiers, never parsed from YAML: the
+    # engine writes its own via object.__setattr__ (frozen dataclass) at
+    # startup -- the edge stamps ``session_id``, the cloud ``boot_id`` --
+    # so every in-process consumer (control plane, workers, scrambler
+    # registration) reads the same value the wire peers carry.
+    session_id: str = ""
+    boot_id: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(

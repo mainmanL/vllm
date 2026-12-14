@@ -21,6 +21,8 @@ def test_log_contains_complete_selected_config_without_reading_key_contents(
         "enable_early_recv": True,
         "scramble": {
             "enable": True,
+            # Legacy v3 topologies carry a residual device_id; it is ignored
+            # on parse (extra="ignore") and must not reach any log line.
             "device_id": "ECPAIR-SN-8A3F91",
             "custom_factor": "biz-2024-q3",
         },

@@ -28,6 +28,7 @@ import msgspec
 import torch
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
+from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.lwd_logger import lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -181,6 +182,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_hint_mqs = {
             connection: create_hint_mq(connection) for connection in connections
         }
+        # This cloud engine process's generation, stamped before super():
+        # _lwd_assemble -> _lwd_start_control_plane reads it through the
+        # factory into the control-plane spec (hence into every accept), and
+        # the heartbeat thread sends it on every beat. A fresh value per
+        # process start is what rotates the payload-scramble factors on a
+        # cloud restart without any operator action; the edge also treats a
+        # change of it as "this cloud DP restarted" (liveness epoch).
+        self._lwd_boot_id = uuid.uuid4().hex[:16]
+        object.__setattr__(vllm_config.lwd_config, "boot_id", self._lwd_boot_id)
         super().__init__(*args, lwd_dp_size=lwd_dp_size, **kwargs)
         # The cloud endpoint worker created its done-report MQ during
         # init_device; now that the executor is up, fetch its handle over
@@ -332,9 +342,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         lwd_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
-        # Liveness epoch (peer-restart line): random per process launch; the
-        # edge treats a change of it as "this cloud DP restarted".
-        self._lwd_boot_id = uuid.uuid4().hex[:16]
+        # The liveness epoch / scramble generation `self._lwd_boot_id` was
+        # drawn in __init__ before this plane was built, so every accept and
+        # heartbeat already carries it.
         self._lwd_hello_interval_s = LWD_HELLO_INTERVAL_S
         self._lwd_last_heartbeat_at = 0.0
         self._lwd_heartbeat_stop = threading.Event()
@@ -389,10 +399,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return False
         return True
 
-    def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
+    def _lwd_handle_peer_registered(
+        self, peer: LwdPeer, *, session_id: str, boot_id: str
+    ) -> None:
         """Engine thread: remember the edge and send it the scheduling
-        limits before anything else."""
+        limits before anything else.
+
+        The wakeup ordering puts the scrambler registration (the pair as
+        exchanged on the wire: the edge's `session_id` from its hello, this
+        cloud's `boot_id`) before any flight on the connection."""
         connection = self._lwd_connection_of(peer)
+        lwd_register_scramble_peer(connection, session_id=session_id, boot_id=boot_id)
         is_restart = connection in self._lwd_seen_connections
         reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
         if reset_result is False:

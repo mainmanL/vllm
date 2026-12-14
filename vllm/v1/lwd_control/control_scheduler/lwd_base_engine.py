@@ -65,9 +65,16 @@ _LWD_TOPOLOGY_RELOAD_TICK = _LwdTopologyReloadTick()
 
 @dataclass(frozen=True)
 class _LwdPeerUp:
-    """`WAKEUP` payload: `peer` completed the control plane handshake."""
+    """`WAKEUP` payload: `peer` completed the control plane handshake.
+
+    The generation pair travels with it so the engine thread registers it
+    (e.g. into the payload scrambler) without racing any request from the
+    peer: input_queue FIFO puts this wakeup before them.
+    """
 
     peer: LwdPeer
+    session_id: str
+    boot_id: str
 
 
 @dataclass(frozen=True)
@@ -83,7 +90,7 @@ class _LwdEngineListener:
     def __init__(self, engine: LwdBaseEngineCore) -> None:
         self._engine = engine
 
-    def on_peer_up(self, peer: LwdPeer) -> None:
+    def on_peer_up(self, peer: LwdPeer, *, session_id: str, boot_id: str) -> None:
         if lwd_observability.enabled:
             lwd_observability.heartbeat(
                 "control_io", progress=True, state=f"peer_up={peer}"
@@ -91,7 +98,7 @@ class _LwdEngineListener:
         # The sender belongs to the engine thread, so registration is handled
         # there; input_queue FIFO puts it before any request from `peer`.
         self._engine.input_queue.put_nowait(
-            (EngineCoreRequestType.WAKEUP, _LwdPeerUp(peer))
+            (EngineCoreRequestType.WAKEUP, _LwdPeerUp(peer, session_id, boot_id))
         )
 
     def on_message(self, peer: LwdPeer, payload: bytes) -> None:
@@ -622,8 +629,12 @@ class LwdBaseEngineCore(EngineCoreProc):
         """IO thread; must not block. True = handled, False = unknown."""
         raise NotImplementedError
 
-    def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
-        """Engine thread: `peer` completed the handshake."""
+    def _lwd_handle_peer_registered(
+        self, peer: LwdPeer, *, session_id: str, boot_id: str
+    ) -> None:
+        """Engine thread: `peer` completed the handshake with the generation
+        pair (`session_id` = the edge engine's own, `boot_id` = the cloud
+        engine's, both already exchanged on the wire)."""
 
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #
@@ -641,7 +652,9 @@ class LwdBaseEngineCore(EngineCoreProc):
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(
             request, _LwdPeerUp
         ):
-            self._lwd_handle_peer_registered(request.peer)
+            self._lwd_handle_peer_registered(
+                request.peer, session_id=request.session_id, boot_id=request.boot_id
+            )
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED and isinstance(
             request, _LwdControlPlaneFailed
         ):

@@ -121,6 +121,9 @@ def _lwd_cloud_spec(
                 if c.connection_id.dp_idx == dp_rank
             )
         ),
+        # This cloud engine process's generation, stamped by the engine
+        # before the plane is created and advertised in every accept.
+        boot_id=lwd_config.boot_id,
         runner_kind=runner_kind,
     )
 
@@ -154,4 +157,7 @@ def _lwd_edge_spec(
         config=lwd_config.topology.control_plane,
         runner_kind=runner_kind,
         ctrl_tos=lwd_ctrl_tos(lwd_config),
+        # This edge engine process's generation, stamped by the engine
+        # before the plane is created and carried in every hello.
+        session_id=lwd_config.session_id,
     )

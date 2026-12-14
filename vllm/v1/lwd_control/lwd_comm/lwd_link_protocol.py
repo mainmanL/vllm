@@ -80,6 +80,9 @@ class LwdLinkAccept(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-ar
     dp_rank: int
     dp_size: int
     session_id: str
+    boot_id: str
+    """Unique per cloud engine process generation, sent down with the
+    accept so the edge immediately knows its peer's identity half."""
     runner_kind: LwdRunnerKind = "v1"
 
 
