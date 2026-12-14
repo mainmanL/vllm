@@ -120,12 +120,14 @@ class LwdCloudHandshake:
         instance_id: int,
         dp_rank: int,
         dp_size: int,
+        boot_id: str,
         expected_edge_ids: tuple[int, ...] = (),
         runner_kind: LwdRunnerKind = "v1",
     ) -> None:
         self._instance_id = instance_id
         self._dp_rank = dp_rank
         self._dp_size = dp_size
+        self._boot_id = boot_id
         self._expected_edge_ids = frozenset(expected_edge_ids)
         self._runner_kind = runner_kind
         self._sessions_by_identity: dict[bytes, _LwdEdgeSession] = {}
@@ -217,5 +219,6 @@ class LwdCloudHandshake:
             dp_rank=self._dp_rank,
             dp_size=self._dp_size,
             session_id=hello.session_id,
+            boot_id=self._boot_id,
             runner_kind=self._runner_kind,
         )
