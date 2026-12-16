@@ -250,6 +250,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_init_prefix_cache()
         self._lwd_edges: set[LwdPeer] = set()
         self._lwd_seen_connections: set[LwdConnectionId] = set()
+        # (session, boot) per connection. The engine thread stamps every
+        # early-recv hint with the pair so the TP worker processes -- which
+        # own the data-plane queues in their own processes -- can register
+        # their process-local scrambler with the same generations.
+        self._lwd_peer_generations: dict[LwdConnectionId, tuple[str, str]] = {}
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
         self.scheduler.lwd_hash_block_size = self._lwd_hash_block_size
         prefix_hash_block_size = self._lwd_hash_block_size
@@ -410,6 +415,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         cloud's `boot_id`) before any flight on the connection."""
         connection = self._lwd_connection_of(peer)
         lwd_register_scramble_peer(connection, session_id=session_id, boot_id=boot_id)
+        self._lwd_peer_generations[connection] = (session_id, boot_id)
         is_restart = connection in self._lwd_seen_connections
         reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
         if reset_result is False:
@@ -944,7 +950,19 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             num_tokens,
             time.monotonic(),
         )
+        # The hint is the engine->worker carrier of the generation pair: the
+        # worker processes own the data-plane queues (and their process-local
+        # scrambler registry) in their own processes on multi-TP clouds.
+        generation = self._lwd_peer_generations.get(connection_id)
+        if generation is None:
+            raise RuntimeError(
+                f"[LWD] RangeNotify seqno={notify.seqno} on {connection_id} "
+                "arrived before the peer handshake registered its "
+                "generation pair"
+            )
         hint_fields: dict[str, Any] = {
+            "session_id": generation[0],
+            "boot_id": generation[1],
             "req_ids": request_ids,
             "rows": [item.num_tokens for item in items],
             "prompt_offsets": [item.offset for item in items],
