@@ -142,12 +142,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
 
     def __init__(self, *args: Any, lwd_dp_size: int, **kwargs: Any) -> None:
         # This edge engine process's generation: an engine instance
-        # attribute, the single source every consumer is wired to
-        # explicitly -- _lwd_assemble passes it into the control-plane
-        # spec (hence into every hello), and the heartbeat re-registration
-        # passes it to the payload scrambler. A fresh UUID per process
-        # start is what rotates the payload-scramble factors on an edge
-        # restart without any operator action.
+        # attribute -- _lwd_assemble passes it into the control-plane
+        # spec (hence into every static hello). The payload scrambler
+        # registers the session the connection's hello carried (a
+        # dynamic link's hello carries its per-cloud session), so both
+        # ends derive the same factors. A fresh UUID per process start
+        # is what rotates them on an edge restart without any operator
+        # action.
         self._lwd_session_id = uuid.uuid4().hex
         super().__init__(*args, lwd_dp_size=lwd_dp_size, **kwargs)
 
@@ -156,6 +157,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # (cloud_id, dp_idx): the engine thread puts, the control-plane IO
         # thread only gets — a keyed read cannot observe a half-applied add.
         self._lwd_runtime_connections: dict[tuple[int | str, int], LwdDPConnection] = {}
+        # The session each settled connection's hello actually carried:
+        # the scrambler re-registration (peer-up and heartbeat) must replay
+        # exactly that value, since the cloud registers the same session
+        # from the hello -- a dynamic link's hello carries its per-cloud
+        # session, a static one the engine's own.
+        self._lwd_connection_sessions: dict[LwdConnectionId, str] = {}
         # Only connections whose data-plane links are ready open for service.
         # A refused build keeps the connection control-plane only; the next
         # detected increment retries that half.
@@ -518,11 +525,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self, peer: LwdPeer, *, session_id: str, boot_id: str
     ) -> None:
         """Engine thread: bind the settled cloud's generation pair into the
-        payload scrambler. The wakeup ordering guarantees this lands before
+        payload scrambler, recording the session for the heartbeat
+        re-registration (which must replay the same value the connection's
+        hello carried). The wakeup ordering guarantees this lands before
         any flight on the connection; a flight that still finds no pair is
         a wiring bug and fails loudly there."""
+        connection = self._lwd_connection_of(peer)
+        self._lwd_connection_sessions[connection] = session_id
         lwd_register_scramble_peer(
-            self._lwd_connection_of(peer), session_id=session_id, boot_id=boot_id
+            connection, session_id=session_id, boot_id=boot_id
         )
 
     def _lwd_dispatch_message(
@@ -542,10 +553,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             # Every beat re-registers the generation pair: after a cloud
             # restart the new accept settles no new peer (the cloud is
             # already in the plane's registered set), so this is the path
-            # that rotates the pair. Same value as at handshake -> silent.
+            # that rotates the pair. Same session as at handshake (the
+            # one its hello carried) -> silent.
             lwd_register_scramble_peer(
                 connection,
-                session_id=self._lwd_session_id,
+                session_id=self._lwd_connection_sessions.get(
+                    connection, self._lwd_session_id
+                ),
                 boot_id=msg.boot_id,
             )
             return True

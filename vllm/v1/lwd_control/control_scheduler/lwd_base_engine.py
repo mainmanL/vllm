@@ -641,8 +641,10 @@ class LwdBaseEngineCore(EngineCoreProc):
         self, peer: LwdPeer, *, session_id: str, boot_id: str
     ) -> None:
         """Engine thread: `peer` completed the handshake with the generation
-        pair (`session_id` = the edge engine's own, `boot_id` = the cloud
-        engine's, both already exchanged on the wire)."""
+        pair (`session_id` = the one this connection's hello carried -- the
+        edge engine's own for static links, its per-cloud session for
+        dynamic links; `boot_id` = the cloud engine's; both already
+        exchanged on the wire)."""
 
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #

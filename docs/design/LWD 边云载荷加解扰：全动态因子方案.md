@@ -5,6 +5,7 @@
 > 修订记录：2026-12-14——拓扑内容/格式演进中，**凡依赖拓扑内容的因子整组暂缓**（方案 A 及 digest 类因子）。
 > 修订记录：2026-12-17——**方案 P（PSK 预共享密钥文件）废弃**：保密性改由 `custom_factor`（拓扑既有字段，未设置回退版本化内置默认常量）承担；custom_factor 与 session/boot 六因子**一步落地为 v4**（不再分两期 bump），实现见 vllm-data-comm/vllm#177 与 vllm-data-comm/vllm-ascend#98。
 > 修订记录：2026-12-17——**世代值载体改为 4.5 候选 A**（engine 实例属性 + 显式接线）：`LwdConfig` 的 `session_id`/`boot_id` 字段删除，不再 frozen 盖章；因子集与 v4 协议不变。
+> 修订记录：2026-12-18——**动态成员下 session 对齐锚点修正**：动态链路 hello 携带 discovery 层每云连接 session（PREPARE/ADOPT 幂等 key），边侧注册/心跳重注册改为以"该连接 hello 实际携带值"为单一事实源（peer-up 记录 + 心跳重放），静态路径不变（其 hello 本就携带引擎属性）。
 
 ## 1. 背景与动机
 
@@ -130,22 +131,23 @@ flowchart LR
     SE -->|"hello 携带"| HA["握手对齐世代对<br/>(wire 上的 session + boot)"]
     BC -->|"心跳下发"| HA
     HA -->|"on_peer_up:<br/>lwd_register_scramble_peer"| RG["scrambler 世代注册表<br/>connection → (session, boot)"]
-    SE -.->|"边心跳每拍重注册<br/>(云重启后的轮换路径)"| RG
+    SE -.->|"边心跳每拍重放 peer-up<br/>记录的连接 session<br/>(云重启后的轮换路径)"| RG
     RG --> KA["BLAKE2b → k"]
 ```
 
 ### 4.2 对齐性论证
 
-- 边端知道：自己的 `session_id`（本地生成）+ 对端云的 `boot_id`（心跳携带）；
+- 边端知道：该连接 hello 携带的 `session_id`（静态=引擎属性；动态=每云连接 session，peer-up 时记录）+ 对端云的 `boot_id`（accept/心跳携带）；
 - 云端知道：对端边的 `session_id`（hello 携带、accept 回显校验）+ 自己的 `boot_id`（本地生成）；
 - 逻辑上两端对齐成立。**但前提是握手结果传到数据面 worker**——这是本方案的核心工程量。
+- 已修复的接线缺陷（2026-12-18）：动态链路接入后 hello 换携带每云连接 session（云侧 prepare/adopt 匹配所必需），但边侧注册/心跳仍读引擎属性——两边注册到不同 `session_edge`，种子必然失配且 fail-loud 门禁不覆盖（两侧都"注册成功"，只是值不同），动态部署开加扰即全量乱码。对齐锚点必须且只能是"该连接 hello 实际携带的值"，任何新增注册路径都要重放该值而不是就近读引擎属性。
 
 ### 4.3 改动点（已随 v4 落地）
 
 | 位置 | 改动 |
 |---|---|
-| scrambler 架构 | 进程级单例保留，构造只绑定 custom_factor；session/boot 经**按连接世代注册表**写入（connection → (session, boot) 映射 + 锁保护）：`register_peer` 重复注册同 pair 幂等静默，pair 变化即轮换并打 INFO（`lwd_payload_scrambler.py:316`） |
-| 控制面 → 数据面注册 | `lwd_register_scramble_peer`：双方 `on_peer_up`（握手 accept 路径，边 `lwd_edge_engine.py:494`、云 `lwd_cloud_engine.py:417`）注册 wire 上对齐的世代对；**边心跳每拍重注册**（`lwd_edge_engine.py:514`）——云重启后无新 accept，这是轮换 pair 的路径 |
+| scrambler 架构 | 进程级单例保留，构造只绑定 custom_factor；session/boot 经**按连接世代注册表**写入（connection → (session, boot) 映射 + 锁保护）：`register_peer` 重复注册同 pair 幂等静默，pair 变化即轮换并打 INFO（`lwd_payload_scrambler.py:313`） |
+| 控制面 → 数据面注册 | `lwd_register_scramble_peer`：双方 `on_peer_up`（握手 accept 路径，边 `lwd_edge_engine.py:524`、云 `lwd_cloud_engine.py:441`）注册 wire 上对齐的世代对——边端 plane 注册 `handshake.hello.session_id`、引擎记入 `_lwd_connection_sessions`；**边心跳每拍重放记录值**（`lwd_edge_engine.py:558`）——云重启后无新 accept，这是轮换 pair 的路径 |
 | fail-loud 门禁 | `seed_for` 对未注册连接抛 `LwdScramblePeerUnregisteredError`；wakeup ordering 保证注册先于该连接任何 flight（docstring 明示：仍查不到 pair 即接线 bug，响亮失败） |
 | hint 世代对 | early-recv hint 盖入 (session, boot) 世代对，供 TP worker 进程照 hint 注册（vllm-ascend 侧） |
 | 重启刷新 | 边重启：云按新 session 重注册（幂等接口天然支持）；云重启：boot_id 换新，边心跳捕获轮换；注册/轮换打点（便于排查"解出乱码"类问题） |
@@ -175,7 +177,7 @@ flowchart LR
 **载体的四条硬约束**（每条独立否决一类候选）：
 
 1. **一次抽取、之后不可变**——必须先于 spec 工厂/心跳/worker spawn 定死；世代对就是"这一代进程"，中途变值等于换身份。
-2. **单一事实源**——两处各抽会送出两个不同的 `session_edge`：注册表键对了、因子错了，bf16 无 CRC，静默乱码。
+2. **单一事实源**——两处各抽会送出两个不同的 `session_edge`：注册表键对了、因子错了，bf16 无 CRC，静默乱码。动态成员下边侧确有第二个 UUID（discovery 层每云连接 session，见本节末），故对齐锚点定为**"该连接 hello 实际携带的值"**：云端从 hello 注册、边端 peer-up 记录同一值，心跳重注册只重放记录值。
 3. **消费者在 plane 之外**——这正是把抽取点放在 engine 的动机：spec 工厂（`lwd_create_control_plane(..., generation=...)` 必填关键字参数）、边心跳重注册（见 4.3）、云 hint 原料 `_lwd_peer_generations` 都拿不到 plane 的实例状态。
 4. **不可能来自 YAML**——世代必须每节点族运行期随机；静态可配值全部署共享，跨 pair 隔离失效（`_LwdEntry` 的 `extra="forbid"` 即为此挡板）。
 
@@ -197,7 +199,9 @@ flowchart LR
 2. 运行态字段混进 YAML 投影对象——`path`/`role`/`instance_id` 是部署给定的，`session_id`/`boot_id` 是进程自抽的，同对象两类语义；
 3. frozen dataclass 的相等性/哈希把运行态字段算进去，同 YAML 跨进程构建的 LwdConfig 不再相等（对 config 做相等比较或当 dict key 的场景需注意）。
 
-现已按候选 A 重构，上述三条不再适用：`LwdConfig` 字段删除、回到纯部署投影；世代值活在引擎实例属性上，经**显式接线**流动——engine `__init__` 一次抽取（边 `self._lwd_session_id`、云 `self._lwd_boot_id`）→ `_lwd_assemble` 把属性传给 `_lwd_start_control_plane(generation=...)` → `lwd_create_control_plane` 的**必填关键字参数**进 spec（边 `session_id` / 云 `boot_id`，spec 是 engine→plane 的唯一载体）→ hello/accept 上线；边心跳每拍重注册直接读引擎属性，云 hint 盖章读 `on_peer_up` 注册的世代对（wire 上边的 session + spec 里云的 boot 汇合）。A 的代价如评估所料并已付清：接线数随消费者线性增长（当前 3 处读取全部显式）、worker 触达仍须 hint/注册回调另开通道、engine 与 plane 双存储形态。已知的宽度 nit（边 32 hex / 云 16 hex）保留原样：两值只做相等比较，宽度是历史遗产，代码注释已注明。
+现已按候选 A 重构，上述三条不再适用：`LwdConfig` 字段删除、回到纯部署投影；世代值活在引擎实例属性上，经**显式接线**流动——engine `__init__` 一次抽取（边 `self._lwd_session_id`、云 `self._lwd_boot_id`）→ `_lwd_assemble` 把属性传给 `_lwd_start_control_plane(generation=...)` → `lwd_create_control_plane` 的**必填关键字参数**进 spec（边 `session_id` / 云 `boot_id`，spec 是 engine→plane 的唯一载体）→ hello/accept 上线；边心跳每拍重注册**重放 peer-up 记录的该连接 session**，云 hint 盖章读 `on_peer_up` 注册的世代对（wire 上边的 session + spec 里云的 boot 汇合）。A 的代价如评估所料并已付清：接线数随消费者线性增长（当前 3 处读取全部显式）、worker 触达仍须 hint/注册回调另开通道、engine 与 plane 双存储形态。已知的宽度 nit（边 32 hex / 云 16 hex）保留原样：两值只做相等比较，宽度是历史遗产，代码注释已注明。
+
+**动态成员（无协调器方案 B）下的第二 session**：动态链路 hello 携带的不是引擎属性，而是 discovery 层为该（边进程 × 云）生成的**每云连接 session**（`lwd_discovery.py` 按 cloud_name 缓存、同轮网络重试复用、换引擎进程才轮换）。它是云侧 PREPARE/ADOPT 状态机的幂等 key 与同名边重启的排水/替换判定依据（详见 `lwd_dynamic_membership_no_coordinator.md`），且 discovery 服务在边 API server 进程内、跨进程拿不到引擎属性，故不能替换回引擎属性。两个 session 各司其职（引擎世代管边重启轮换，连接 session 管云侧成员状态机），scrambler 只认 hello 上那一个：云端从 hello 注册，边端 plane 注册 `handshake.hello.session_id`（即该连接自己发出去的值），引擎记入 `_lwd_connection_sessions` 供心跳重放——静态链路该值恰好就是引擎属性，行为不变。
 
 ## 5. 方案 A：ConnectionId 拓扑推导因子（暂缓：拓扑演进中）
 

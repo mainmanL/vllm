@@ -1010,7 +1010,13 @@ class LwdEdgeControlPlane(LwdControlPlane):
                 cloud,
                 handshake.hello.session_id,
             )
-            self._register_peer(cloud, session_id=self._session_id, boot_id=boot_id)
+            # The pair must carry the session this connection's hello
+            # actually sent: the cloud registers the same value from that
+            # hello, and only a dynamic link's hello carries its per-cloud
+            # session instead of the engine's own.
+            self._register_peer(
+                cloud, session_id=handshake.hello.session_id, boot_id=boot_id
+            )
 
     def _fail_handshake(self, reason: str) -> None:
         lwd_logger.error(
